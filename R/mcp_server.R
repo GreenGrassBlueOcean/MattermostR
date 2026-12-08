@@ -9,30 +9,74 @@
   stats::setNames(list(), character(0L))
 }
 
+#' Evaluate an expression with R stdout diverted to stderr
+#'
+#' Isolates tool execution so accidental \code{cat()} or \code{print()} calls
+#' inside dependencies never contaminate the JSON-RPC stdout pipe.
+#'
+#' @param expr Expression to evaluate.
+#' @return The evaluated result of \code{expr}.
+#' @keywords internal
+#' @noRd
+.mm_mcp_eval_isolated <- function(expr) {
+  sink(stderr(), type = "output")
+  on.exit(sink(NULL, type = "output"), add = TRUE)
+  force(expr)
+}
+
+#' Write a single newline-delimited JSON-RPC frame and flush
+#'
+#' @param obj List object to serialize as JSON-RPC 2.0.
+#' @param out_con Output connection (typically \code{stdout()}).
+#' @return Invisible \code{NULL}.
+#' @keywords internal
+#' @noRd
+.mm_mcp_write_response <- function(obj, out_con) {
+  cat(as.character(jsonlite::toJSON(obj, auto_unbox = TRUE)), "\n",
+      file = out_con, sep = "")
+  try(flush(out_con), silent = TRUE)
+  utils::flush.console()
+  invisible(NULL)
+}
+
 #' Run the MattermostR MCP Server over stdio
 #'
 #' Starts a blocking JSON-RPC 2.0 reading loop on standard input, dispatching
 #' Mattermost channel inspection, search, messaging, and noise-purge tools.
 #'
-#' @param con Connection to read from (default: stdin).
-#' @param test_mode Logical. If `TRUE`, exits on EOF (default: `FALSE`).
-#' @param auth Optional `mattermost_auth` object for testing or explicit auth.
-#' @param silent Logical. If `TRUE`, suppresses startup messages. Default `FALSE`.
-#' @param out_con Connection to write JSON-RPC responses to (default: `stderr()`
-#'   for `3>&1 1>&2 2>&3` OS wrapper compatibility).
-#' @return Invisibly returns `NULL` when the loop terminates.
+#' OS file descriptor 1 (\code{stdout()}) is kept exclusively for
+#' newline-delimited JSON-RPC frames while OS file descriptor 2 (\code{stderr()})
+#' receives all R diagnostics, diverted tool \code{stdout()} output, and
+#' C-level \code{REprintf} messages (such as \code{curl.dll} SSL backend
+#' initialization on Windows). Each request handler executes inside
+#' \code{.mm_mcp_eval_isolated()} so stray \code{print()}/\code{cat()} calls
+#' never corrupt the MCP protocol stream.
+#'
+#' @param con Connection to read from (default: \code{NULL}, opening
+#'   \code{file("stdin", open = "r")}).
+#' @param test_mode Logical. Kept for backward compatibility; the blocking loop
+#'   always terminates cleanly on stdin EOF (default: \code{FALSE}).
+#' @param auth Optional \code{mattermost_auth} object for testing or explicit auth.
+#' @param silent Logical. If \code{TRUE}, suppresses startup messages on
+#'   \code{stderr()}. Default \code{FALSE}.
+#' @param out_con Connection to write JSON-RPC responses to (default:
+#'   \code{stdout()}, keeping OS fd 1 dedicated to JSON-RPC while OS fd 2
+#'   receives R and C-level diagnostics).
+#' @return Invisibly returns \code{NULL} when the loop terminates.
 #' @export
 #' @examples
 #' \dontrun{
+#' # Production stdio mode (stdout = JSON-RPC, stderr = diagnostics)
 #' run_mcp_stdio(silent = TRUE)
 #' }
+#' # Offline unit-test mode with in-memory connections
+#' in_con <- textConnection('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}', open = "r")
+#' out_buf <- character(0)
+#' out_con <- textConnection("out_buf", open = "w", local = TRUE)
+#' run_mcp_stdio(con = in_con, test_mode = TRUE, silent = TRUE, out_con = out_con)
+#' close(in_con); close(out_con)
 run_mcp_stdio <- function(con = NULL, test_mode = FALSE, auth = NULL,
-                          silent = FALSE, out_con = stderr()) {
-  if (!test_mode) {
-    sink(stderr(), type = "output")
-    on.exit(sink(NULL, type = "output"), add = TRUE)
-  }
-
+                          silent = FALSE, out_con = stdout()) {
   state <- new.env(parent = emptyenv())
   state$auth <- auth
   state$silent <- silent
@@ -49,9 +93,7 @@ run_mcp_stdio <- function(con = NULL, test_mode = FALSE, auth = NULL,
   while (TRUE) {
     line <- readLines(con, n = 1L, warn = FALSE)
     if (length(line) == 0L) {
-      if (test_mode) break
-      Sys.sleep(0.1)
-      next
+      break
     }
     if (!nzchar(trimws(line))) next
 
@@ -59,10 +101,8 @@ run_mcp_stdio <- function(con = NULL, test_mode = FALSE, auth = NULL,
       req <- jsonlite::fromJSON(line, simplifyVector = FALSE)
       if (!is.null(req$method)) {
         if (is.null(req$id)) next
-        res <- .mm_mcp_handle_request(req, state)
-        cat(as.character(jsonlite::toJSON(res, auto_unbox = TRUE)), "\n",
-            file = out_con, sep = "")
-        utils::flush.console()
+        res <- .mm_mcp_eval_isolated(.mm_mcp_handle_request(req, state))
+        .mm_mcp_write_response(res, out_con)
       }
     }, error = function(e) {
       err_response <- list(
@@ -70,9 +110,7 @@ run_mcp_stdio <- function(con = NULL, test_mode = FALSE, auth = NULL,
         id = NULL,
         error = list(code = -32700L, message = paste("Parse error:", e$message))
       )
-      cat(as.character(jsonlite::toJSON(err_response, auto_unbox = TRUE)), "\n",
-          file = out_con, sep = "")
-      utils::flush.console()
+      .mm_mcp_write_response(err_response, out_con)
     })
   }
   invisible(NULL)

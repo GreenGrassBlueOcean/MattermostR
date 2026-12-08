@@ -9,30 +9,50 @@ run_mcp_stdio(
   test_mode = FALSE,
   auth = NULL,
   silent = FALSE,
-  out_con = stderr()
+  out_con = stdout()
 )
 }
 \arguments{
-\item{con}{Connection to read from (default: stdin).}
+\item{con}{Connection to read from (default: \code{NULL}, opening
+\code{file("stdin", open = "r")}).}
 
-\item{test_mode}{Logical. If `TRUE`, exits on EOF (default: `FALSE`).}
+\item{test_mode}{Logical. Kept for backward compatibility; the blocking loop
+always terminates cleanly on stdin EOF (default: \code{FALSE}).}
 
-\item{auth}{Optional `mattermost_auth` object for testing or explicit auth.}
+\item{auth}{Optional \code{mattermost_auth} object for testing or explicit auth.}
 
-\item{silent}{Logical. If `TRUE`, suppresses startup messages. Default `FALSE`.}
+\item{silent}{Logical. If \code{TRUE}, suppresses startup messages on
+\code{stderr()}. Default \code{FALSE}.}
 
-\item{out_con}{Connection to write JSON-RPC responses to (default: `stderr()`
-for `3>&1 1>&2 2>&3` OS wrapper compatibility).}
+\item{out_con}{Connection to write JSON-RPC responses to (default:
+\code{stdout()}, keeping OS fd 1 dedicated to JSON-RPC while OS fd 2
+receives R and C-level diagnostics).}
 }
 \value{
-Invisibly returns `NULL` when the loop terminates.
+Invisibly returns \code{NULL} when the loop terminates.
 }
 \description{
 Starts a blocking JSON-RPC 2.0 reading loop on standard input, dispatching
 Mattermost channel inspection, search, messaging, and noise-purge tools.
 }
+\details{
+OS file descriptor 1 (\code{stdout()}) is kept exclusively for
+newline-delimited JSON-RPC frames while OS file descriptor 2 (\code{stderr()})
+receives all R diagnostics, diverted tool \code{stdout()} output, and
+C-level \code{REprintf} messages (such as \code{curl.dll} SSL backend
+initialization on Windows). Each request handler executes inside
+\code{.mm_mcp_eval_isolated()} so stray \code{print()}/\code{cat()} calls
+never corrupt the MCP protocol stream.
+}
 \examples{
 \dontrun{
+# Production stdio mode (stdout = JSON-RPC, stderr = diagnostics)
 run_mcp_stdio(silent = TRUE)
 }
+# Offline unit-test mode with in-memory connections
+in_con <- textConnection('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}', open = "r")
+out_buf <- character(0)
+out_con <- textConnection("out_buf", open = "w", local = TRUE)
+run_mcp_stdio(con = in_con, test_mode = TRUE, silent = TRUE, out_con = out_con)
+close(in_con); close(out_con)
 }
